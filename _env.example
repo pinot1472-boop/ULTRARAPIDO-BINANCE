@@ -1,0 +1,28 @@
+# Copia estos valores en las Variables de Railway. No subas un .env real a GitHub.
+TELEGRAM_TOKEN=123456:ABC-tu-token-de-botfather
+TELEGRAM_CHAT_ID=123456789
+QUOTE_ASSET=USDT
+
+# ── 🚀 PUMP: subida en curso ──
+PUMP_WINDOW=60          # segundos que mira hacia atrás
+PUMP_MOVE=0.015         # subida mínima (0.015 = 1.5%)
+PUMP_VOL_X=5            # volumen vs. lo normal (media de 24 h)
+PUMP_MIN_USDT=20000     # USDT mínimos negociados dentro de la ventana
+COOLDOWN=600            # segundos entre avisos del mismo par
+
+# ── 👀 VIGILANCIA: volumen anormal + precio empezando a subir (señal temprana, más ruido) ──
+PRE_ENABLED=1           # 0 = desactivada
+PRE_WINDOW=150
+PRE_VOL_X=8
+PRE_MIN_MOVE=0.004      # subida neta mínima (0.4%)
+PRE_MIN_USDT=25000
+PRE_COOLDOWN=900
+PRE_MAX_PER_HOUR=12
+
+# ── Filtros y frenos ──
+MIN_24H_USDT=100000     # ignora pares con menos volumen de 24 h
+MAX_ALERTS_PER_MIN=8    # tope global de avisos por minuto
+SUMMARY_HOURS=6         # resumen de resultados cada N horas (0 = nunca)
+# EXCLUDE=USDC,FDUSD    # monedas base a ignorar (opcional)
+
+# Ya no se usan en la v2: INTERVAL, WINDOW, VOL_RATIO, MIN_MOVE, MIN_QUOTE_VOL, STREAMS_PER_CONN

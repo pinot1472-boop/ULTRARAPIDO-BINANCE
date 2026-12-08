@@ -1,656 +1,502 @@
 """
-Escáner personal de señales en Binance → Telegram.
-NO ejecuta órdenes ni opera por ti: solo envía señales; tú las abres a mano
-(cada alerta lleva un botón que abre el par directamente en Binance).
+Escáner personal de pumps en Binance (spot) con alertas a tu Telegram.
+NO ejecuta órdenes. Solo te avisa para que decidas tú manualmente.
 
-Señales:
-- Volumen spot USDT (en TIEMPO REAL, sin esperar a que cierre la vela)
-- Funding Rate extremo de TODOS los perpetuos USDT-M (stream en vivo, 1 s)
-- Long/Short Ratio de los top N futuros
-- Fear & Greed Index (extremos + contexto en las alertas de volumen)
+v2 · tiempo real
+  Antes: miraba velas de 1 minuto y solo avisaba cuando la vela CERRABA
+         (hasta 60 s tarde y con la subida ya hecha).
+  Ahora: una única conexión a !miniTicker@arr (todos los pares, 1 actualización
+         por segundo) y ventanas móviles de segundos. Avisa MIENTRAS sube.
 
-Velocidad:
-- Volumen: se evalúa en cada actualización de la vela abierta (~cada 2 s)
-- Telegram: cola con prioridad + workers paralelos + conexión caliente (keep-alive)
-- Funding: WebSocket de todo el mercado en vez de polling cada 15 min
-- orjson + uvloop si están instalados (opcionales)
+  👀 VIGILANCIA  volumen anormal acumulándose + el precio empieza a subir.
+                 Señal temprana y débil: muchas veces no pasa nada.
+  🚀 PUMP        subida en curso con volumen anormal.
+
+  Además mide qué hizo el precio 1, 5 y 15 min después de cada aviso y te manda
+  un resumen, para ajustar los umbrales con datos reales y no a ojo.
+
+Nota: nadie puede predecir con fiabilidad qué moneda explotará dentro de 2 minutos.
+Lo que sí se puede es reducir el retraso: avisar a los pocos segundos de empezar.
 """
 import asyncio
 import collections
-import itertools
 import json
 import logging
 import os
-import sys
 import time
 
 import httpx
 import websockets
+from websockets.exceptions import ConnectionClosedOK
 
-try:
-    import orjson
-
-    loads = orjson.loads
-except ImportError:  # pragma: no cover
-    loads = json.loads
-
-# ─── Configuración base ───────────────────────────────────────────────────────
+# ───────────────────────────── Configuración ─────────────────────────────
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-TG_WORKERS = int(os.environ.get("TG_WORKERS", "4"))
-TG_TIMEOUT = float(os.environ.get("TG_TIMEOUT", "6"))
-TG_RETRIES = int(os.environ.get("TG_RETRIES", "3"))
+QUOTE = os.environ.get("QUOTE_ASSET", "USDT").upper()
+EXCLUDE = {x.strip().upper() for x in os.environ.get("EXCLUDE", "").split(",") if x.strip()}
 
-QUOTE = os.environ.get("QUOTE_ASSET", "USDT")
-INTERVAL = os.environ.get("INTERVAL", "1m")
-WINDOW = int(os.environ.get("WINDOW", "20"))
-VOL_RATIO = float(os.environ.get("VOL_RATIO", "3"))
-MIN_MOVE = float(os.environ.get("MIN_MOVE", "0.02"))
-MIN_QUOTE_VOL = float(os.environ.get("MIN_QUOTE_VOL", "50000"))
-COOLDOWN = int(os.environ.get("COOLDOWN", "900"))
-STREAMS_PER_CONN = int(os.environ.get("STREAMS_PER_CONN", "200"))
-MIN_24H_QUOTE_VOL = float(os.environ.get("MIN_24H_QUOTE_VOL", "100000"))
-PRELOAD_LIMIT = int(os.environ.get("PRELOAD_LIMIT", "400"))
-PRELOAD_CONCURRENCY = int(os.environ.get("PRELOAD_CONCURRENCY", "20"))
 
-# ─── Fear & Greed ─────────────────────────────────────────────────────────────
-FNG_EXTREME_FEAR = int(os.environ.get("FNG_EXTREME_FEAR", "25"))
-FNG_EXTREME_GREED = int(os.environ.get("FNG_EXTREME_GREED", "75"))
-FNG_CHECK_INTERVAL = int(os.environ.get("FNG_CHECK_INTERVAL", "900"))
-FNG_COOLDOWN = int(os.environ.get("FNG_COOLDOWN", "21600"))
+def num(name, default):
+    return float(os.environ.get(name, default))
 
-# ─── Long/Short (top N por volumen de futuros) ────────────────────────────────
-LS_TOP_N = int(os.environ.get("LS_TOP_N", "50"))
-LS_PERIOD = os.environ.get("LS_PERIOD", "5m")  # el dato de Binance se actualiza cada 5 min
-LS_CHECK_INTERVAL = int(os.environ.get("LS_CHECK_INTERVAL", "60"))
-LS_LONG_THRESHOLD = float(os.environ.get("LS_LONG_THRESHOLD", "0.70"))
-LS_SHORT_THRESHOLD = float(os.environ.get("LS_SHORT_THRESHOLD", "0.70"))
-LS_COOLDOWN = int(os.environ.get("LS_COOLDOWN", "3600"))
-LS_CONCURRENCY = int(os.environ.get("LS_CONCURRENCY", "16"))
-LS_MAX_PER_CYCLE = int(os.environ.get("LS_MAX_PER_CYCLE", "10"))
 
-# ─── Funding Rate (todos los perpetuos) ───────────────────────────────────────
-FUNDING_THRESHOLD = float(os.environ.get("FUNDING_THRESHOLD", "0.001"))  # 0.1%
-FUNDING_COOLDOWN = int(os.environ.get("FUNDING_COOLDOWN", "7200"))
-FUNDING_MAX_PER_MSG = int(os.environ.get("FUNDING_MAX_PER_MSG", "15"))
+# 🚀 PUMP: subida en curso
+PUMP_WINDOW = num("PUMP_WINDOW", 60)          # segundos que mira hacia atrás
+PUMP_MOVE = num("PUMP_MOVE", 0.015)           # subida mínima desde el mínimo de la ventana (0.015 = 1.5%)
+PUMP_VOL_X = num("PUMP_VOL_X", 5)             # volumen de la ventana vs. su ritmo normal (media de 24 h)
+PUMP_MIN_USDT = num("PUMP_MIN_USDT", 20000)   # volumen mínimo negociado dentro de la ventana
+COOLDOWN = num("COOLDOWN", 600)               # segundos entre dos avisos PUMP del mismo par
 
-# ─── Endpoints ────────────────────────────────────────────────────────────────
-BINANCE_REST = "https://api.binance.com/api/v3/exchangeInfo"
-BINANCE_TICKER_24H = "https://api.binance.com/api/v3/ticker/24hr"
-BINANCE_KLINES = "https://api.binance.com/api/v3/klines"
-BINANCE_WS = "wss://stream.binance.com:9443/stream?streams="
+# 👀 VIGILANCIA: volumen anormal + el precio empieza a subir
+PRE_ENABLED = os.environ.get("PRE_ENABLED", "1") == "1"
+PRE_WINDOW = num("PRE_WINDOW", 150)
+PRE_VOL_X = num("PRE_VOL_X", 8)
+PRE_MIN_MOVE = num("PRE_MIN_MOVE", 0.004)     # subida mínima (0.004 = 0.4%)
+PRE_MIN_USDT = num("PRE_MIN_USDT", 25000)
+PRE_COOLDOWN = num("PRE_COOLDOWN", 900)
+PRE_MAX_PER_HOUR = int(num("PRE_MAX_PER_HOUR", 12))
 
-FAPI_EXCHANGE = "https://fapi.binance.com/fapi/v1/exchangeInfo"
-FAPI_TICKER_24H = "https://fapi.binance.com/fapi/v1/ticker/24hr"
-FAPI_PREMIUM = "https://fapi.binance.com/fapi/v1/premiumIndex"
-FAPI_LS_GLOBAL = "https://fapi.binance.com/futures/data/globalLongShortAccountRatio"
-FAPI_LS_TOP = "https://fapi.binance.com/futures/data/topLongShortAccountRatio"
-# Desde 2026 los streams de mercado de futuros viven bajo /market/ (la ruta antigua
-# /stream conecta pero ya no envía markPrice).
-FSTREAM_MARK = "wss://fstream.binance.com/market/stream?streams=!markPrice@arr@1s"
-FNG_API = "https://api.alternative.me/fng/?limit=1"
+# Filtros y frenos generales
+MIN_24H_USDT = num("MIN_24H_USDT", 100000)    # ignora pares con menos volumen en 24 h
+MAX_ALERTS_PER_MIN = int(num("MAX_ALERTS_PER_MIN", 8))
+SUMMARY_HOURS = num("SUMMARY_HOURS", 6)       # 0 = sin resumen
+
+# Técnicos (normalmente no hace falta tocarlos)
+TELEGRAM_API = os.environ.get("TELEGRAM_API", "https://api.telegram.org").rstrip("/")
+BINANCE_WS = os.environ.get("BINANCE_WS", "wss://stream.binance.com:9443").rstrip("/")
+STALL_TIMEOUT = num("STALL_TIMEOUT", 20)      # segundos sin datos -> reconectar
+STALE_SEC = num("STALE_SEC", 120)             # un aviso que lleva más tiempo en cola ya no sirve
+TRACK_POLL = num("TRACK_POLL", 5)
+
+RECENT = 30         # ventana corta (s) para comprobar que el volumen se está acelerando
+PRE_ACCEL = 0.3     # la vigilancia exige que >=30% del volumen sea de los últimos RECENT s
+NEAR_HIGH = 0.997   # el precio debe estar a <0.3% del máximo de la ventana (sigue subiendo)
+HORIZONS = (60, 300, 900)                      # segundos a los que se mide el resultado
+KEEP = max(PUMP_WINDOW, PRE_WINDOW, RECENT) + 30
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-# httpx loguea cada petición con la URL completa → filtraba el token de Telegram en los logs.
+# httpx escribe en INFO la URL completa de cada petición, y la de Telegram lleva tu token. Se silencia.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
-sentiment_state = {"fng_value": None, "fng_label": None}
-_tasks = set()
+
+# ───────────────────────────── Utilidades ─────────────────────────────
+def scrub(e):
+    """Quita el token de Telegram de los mensajes de error antes de loguearlos."""
+    return str(e).replace(TELEGRAM_TOKEN, "***")
 
 
-def spawn(coro):
-    t = asyncio.create_task(coro)
-    _tasks.add(t)
-    t.add_done_callback(_tasks.discard)
-    return t
+def fmt_price(p):
+    if p >= 1000:
+        return f"{p:,.2f}"
+    if p >= 1:
+        return f"{p:.4f}".rstrip("0").rstrip(".")
+    return f"{p:.8f}".rstrip("0").rstrip(".") or "0"
 
 
-def safe(e):
-    """Texto de error sin el token de Telegram."""
-    return str(e).replace(TELEGRAM_TOKEN, "***")[:200]
+def fmt_usd(x):
+    if x >= 1e6:
+        return f"{x / 1e6:.1f}M"
+    if x >= 1e3:
+        return f"{x / 1e3:.0f}K"
+    return f"{x:.0f}"
 
 
-# ─── Telegram: cola con prioridad + workers paralelos ─────────────────────────
-PRIO_SPOT, PRIO_FUNDING, PRIO_FNG, PRIO_LS = 0, 1, 1, 2
+def fmt_dur(sec):
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec} s"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m} min {s} s"
+    h, m = divmod(m, 60)
+    return f"{h} h {m} min"
 
 
-class Notifier:
+class Sym:
+    __slots__ = ("hist", "last_q", "price", "open24", "q24", "pre_ts", "pump_ts")
+
     def __init__(self):
-        self.base = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-        self.client = httpx.AsyncClient(
-            limits=httpx.Limits(max_keepalive_connections=8, max_connections=8, keepalive_expiry=120),
-            timeout=httpx.Timeout(TG_TIMEOUT, connect=4),
-        )
-        self.q = asyncio.PriorityQueue()
-        self.seq = itertools.count()
-
-    def send(self, text, buttons=None, prio=PRIO_FUNDING):
-        """buttons: lista de (texto, url). Un botón por fila."""
-        self.q.put_nowait((prio, next(self.seq), text, buttons, 0))
-
-    async def start(self):
-        try:  # abre la conexión TLS de antemano → el primer mensaje sale sin handshake
-            await self.client.get(f"{self.base}/getMe")
-        except Exception as e:
-            log.warning("Warm-up Telegram falló: %s", safe(e))
-        for _ in range(TG_WORKERS):
-            spawn(self._worker())
-
-    async def _worker(self):
-        while True:
-            prio, seq, text, buttons, tries = await self.q.get()
-            payload = {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True}
-            if buttons:
-                payload["reply_markup"] = {
-                    "inline_keyboard": [[{"text": t, "url": u}] for t, u in buttons]
-                }
-            retry_after = None
-            try:
-                r = await self.client.post(f"{self.base}/sendMessage", json=payload)
-                if r.status_code == 200:
-                    continue
-                if r.status_code == 429:
-                    try:
-                        retry_after = float(r.json()["parameters"]["retry_after"]) + 0.1
-                    except Exception:
-                        retry_after = 1.0
-                elif r.status_code >= 500:
-                    retry_after = 0.5
-                else:
-                    log.error("Telegram %s: %s", r.status_code, r.text[:200])
-                    continue
-            except Exception as e:
-                log.error("Error Telegram: %s", safe(e))
-                retry_after = 0.5
-
-            if tries < TG_RETRIES:
-                await asyncio.sleep(retry_after)
-                self.q.put_nowait((prio, seq, text, buttons, tries + 1))
+        self.hist = collections.deque()   # (ts, precio, flujo en USDT de esa actualización)
+        self.last_q = None                # volumen de 24 h anterior (para sacar el flujo nuevo)
+        self.price = self.open24 = self.q24 = 0.0
+        self.pre_ts = self.pump_ts = float("-inf")
 
 
-def fng_line():
-    v, label = sentiment_state["fng_value"], sentiment_state["fng_label"]
-    return "" if v is None else f"\nFear & Greed: {v} ({label})"
-
-
-def spot_url(base):
-    return f"https://www.binance.com/en/trade/{base}_{QUOTE}?type=spot"
-
-
-def fut_url(sym):
-    return f"https://www.binance.com/en/futures/{sym}"
-
-
-# La PRIMERA línea de cada mensaje es lo que se ve en la pantalla de bloqueo:
-# lleva el dato clave para decidir sin abrir Telegram. El detalle va debajo.
-def fmt_x(r):
-    """Multiplicador de volumen: 7.4x por debajo de 10, 13x a partir de ahí."""
-    return f"{r:.1f}x" if r < 10 else f"{r:.0f}x"
-
-
-def spot_message(base, ratio, move, price, qv, taker=None):
-    headline = f"⚡ {base} {move * 100:+.1f}% · {fmt_x(ratio)}"
-    if taker is not None:
-        headline += f" · {taker * 100:.0f}% compras"
-    return (
-        f"{headline}\n"
-        f"{base}/{QUOTE} ({INTERVAL}) · precio {price:.8g}\n"
-        f"Volumen en {QUOTE}: {qv:,.0f}"
-        f"{fng_line()}"
-    )
-
-
-# ─── Spot volume scanner ──────────────────────────────────────────────────────
-
-async def fetch_symbols(client):
-    for attempt in range(5):
-        try:
-            r = await client.get(BINANCE_REST, timeout=20)
-            r.raise_for_status()
-            candidates = [
-                s["symbol"]
-                for s in r.json()["symbols"]
-                if s["status"] == "TRADING"
-                and s["quoteAsset"] == QUOTE
-                and s.get("isSpotTradingAllowed")
-            ]
+def window_stats(hist, now, w):
+    """Recorre la historia hacia atrás. Devuelve:
+    (USDT negociados en la ventana, mínimo, instante del mínimo, máximo, precio de partida)."""
+    cutoff = now - w
+    flow = 0.0
+    lo = hi = start = hist[-1][1]
+    lo_t = hist[-1][0]
+    for t, p, f in reversed(hist):
+        if t < cutoff:
+            start = p                     # último precio conocido antes de la ventana
+            if p < lo:
+                lo, lo_t = p, cutoff
+            if p > hi:
+                hi = p
             break
-        except Exception as e:
-            log.warning("No pude leer exchangeInfo (%s), reintento %d", e, attempt + 1)
-            await asyncio.sleep(10 * (attempt + 1))
-    else:
-        raise RuntimeError("No se pudo obtener la lista de pares de Binance")
-
-    try:
-        r = await client.get(BINANCE_TICKER_24H, timeout=20)
-        r.raise_for_status()
-        cset = set(candidates)
-        vol_map = {
-            t["symbol"]: float(t.get("quoteVolume", 0)) for t in r.json() if t.get("symbol") in cset
-        }
-        filtered = [s for s in candidates if vol_map.get(s, 0) >= MIN_24H_QUOTE_VOL]
-        filtered.sort(key=lambda s: vol_map.get(s, 0), reverse=True)
-        log.info(
-            "Pares spot %s: %d candidatos → %d tras filtro 24h (>= %.0f)",
-            QUOTE, len(candidates), len(filtered), MIN_24H_QUOTE_VOL,
-        )
-        return filtered
-    except Exception as e:
-        log.warning("No pude obtener ticker 24h (%s). Uso lista sin filtrar.", e)
-        return candidates
+        flow += f
+        start = p                         # (si no hay nada anterior, parte del dato más antiguo)
+        if p < lo:
+            lo, lo_t = p, t
+        if p > hi:
+            hi = p
+    return flow, lo, lo_t, hi, start
 
 
-async def preload_history(client, symbols, vols):
-    to_load = symbols[:PRELOAD_LIMIT]
-    if not to_load:
-        return
-    sem = asyncio.Semaphore(PRELOAD_CONCURRENCY)
-    loaded = 0
+# ───────────────────────────── Telegram ─────────────────────────────
+class Notifier:
+    """Cola de envío: el escáner nunca espera a Telegram, y la conexión se mantiene caliente."""
 
-    async def one(sym):
-        nonlocal loaded
-        async with sem:
-            for attempt in range(2):
+    def __init__(self, client):
+        self.client = client
+        self.queue = asyncio.Queue()
+        self.send_url = f"{TELEGRAM_API}/bot{TELEGRAM_TOKEN}/sendMessage"
+        self.ping_url = f"{TELEGRAM_API}/bot{TELEGRAM_TOKEN}/getMe"
+
+    def send(self, text):
+        self.queue.put_nowait((time.time(), text))
+
+    async def worker(self):
+        while True:
+            queued_at, text = await self.queue.get()
+            waited = time.time() - queued_at
+            if waited > STALE_SEC:
+                log.warning("Aviso descartado: llevaba %.0f s en cola", waited)
+                continue
+            for attempt in range(4):
                 try:
-                    r = await client.get(
-                        BINANCE_KLINES,
-                        params={"symbol": sym, "interval": INTERVAL, "limit": WINDOW + 1},
-                        timeout=12,
+                    r = await self.client.post(
+                        self.send_url,
+                        json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True},
+                        timeout=10,
                     )
-                    r.raise_for_status()
-                    # La última vela es la que está en curso: se descarta para que el
-                    # promedio solo use velas CERRADAS.
-                    qvs = [float(k[7]) for k in r.json()[:-1]]
-                    if qvs:
-                        vols[sym] = collections.deque(qvs[-WINDOW:], maxlen=WINDOW)
-                        loaded += 1
-                    return
-                except Exception:
-                    await asyncio.sleep(1)
-
-    await asyncio.gather(*(one(s) for s in to_load))
-    log.info("Historial precargado para %d/%d pares", loaded, len(to_load))
-
-
-def check(sym, k, vols, last, alerted, now):
-    """
-    Se llama en CADA actualización de vela (abierta o cerrada).
-    Dispara en cuanto se cumplen las condiciones, sin esperar al cierre.
-    Devuelve (ratio, move, qv, precio, taker) o None.
-    taker = fracción del volumen que son compras agresivas (None si Binance no lo envía).
-    """
-    hist = vols.get(sym)
-    if hist is None:
-        hist = vols[sym] = collections.deque(maxlen=WINDOW)
-    qv = float(k["q"])
-    result = None
-
-    if len(hist) == WINDOW and alerted.get(sym) != k["t"]:
-        o = float(k["o"])
-        c = float(k["c"])
-        if o > 0 and qv >= MIN_QUOTE_VOL and (c - o) / o >= MIN_MOVE:
-            avg = sum(hist) / WINDOW
-            if avg > 0 and qv >= VOL_RATIO * avg and now - last.get(sym, 0) > COOLDOWN:
-                last[sym] = now
-                alerted[sym] = k["t"]  # una sola alerta por vela
-                q_taker = k.get("Q")
-                taker = float(q_taker) / qv if q_taker is not None and qv > 0 else None
-                result = (qv / avg, (c - o) / o, qv, c, taker)
-
-    if k["x"]:  # vela cerrada → entra al histórico
-        hist.append(qv)
-    return result
-
-
-async def watch_group(group, tg, vols, last, alerted):
-    streams = "/".join(f"{s.lower()}@kline_{INTERVAL}" for s in group)
-    url = BINANCE_WS + streams
-    backoff = 3
-    while True:
-        try:
-            async with websockets.connect(
-                url, ping_interval=20, max_size=2**22, compression=None, open_timeout=10
-            ) as ws:
-                log.info("Conectado a %d pares spot", len(group))
-                backoff = 3
-                async for raw in ws:
-                    msg = loads(raw)
-                    k = msg.get("data", {}).get("k")
-                    if not k:
-                        continue
-                    res = check(k["s"], k, vols, last, alerted, time.time())
-                    if not res:
-                        continue
-                    ratio, move, qv, price, taker = res
-                    sym = k["s"]
-                    base = sym[: -len(QUOTE)]
-                    tg.send(
-                        spot_message(base, ratio, move, price, qv, taker),
-                        buttons=[(f"Abrir {base}/{QUOTE}", spot_url(base))],
-                        prio=PRIO_SPOT,
-                    )
-                    ev = msg["data"].get("E")
-                    lag = f" | retraso evento→bot {int(time.time() * 1000 - ev)} ms" if ev else ""
-                    log.info("SEÑAL VOLUMEN %s %.1fx +%.2f%%%s", sym, ratio, move * 100, lag)
-        except Exception as e:
-            log.warning("Conexión spot caída (%s). Reintento en %ds", e, backoff)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 60)
-
-
-# ─── Futures helpers ──────────────────────────────────────────────────────────
-
-async def fetch_futures_symbols(client):
-    """Perpetuos USDT-M ordenados por volumen 24h (desc)."""
-    try:
-        r = await client.get(FAPI_EXCHANGE, timeout=20)
-        r.raise_for_status()
-        perps = [
-            s["symbol"]
-            for s in r.json()["symbols"]
-            if s.get("contractType") == "PERPETUAL"
-            and s.get("quoteAsset") == "USDT"
-            and s.get("status") == "TRADING"
-        ]
-    except Exception as e:
-        log.warning("No pude leer futures exchangeInfo: %s", e)
-        return []
-
-    try:
-        r = await client.get(FAPI_TICKER_24H, timeout=20)
-        r.raise_for_status()
-        pset = set(perps)
-        vol_map = {
-            t["symbol"]: float(t.get("quoteVolume", 0)) for t in r.json() if t.get("symbol") in pset
-        }
-        perps.sort(key=lambda s: vol_map.get(s, 0), reverse=True)
-        log.info("Futuros USDT-M perpetuos: %d (ordenados por volumen)", len(perps))
-    except Exception as e:
-        log.warning("No pude ordenar futuros por volumen: %s", e)
-    return perps
-
-
-# ─── Fear & Greed ─────────────────────────────────────────────────────────────
-
-async def monitor_fear_greed(client, tg):
-    last_zone = None
-    last_ts = 0
-    while True:
-        try:
-            r = await client.get(FNG_API, timeout=10)
-            r.raise_for_status()
-            data = r.json()["data"][0]
-            value = int(data["value"])
-            label = data["value_classification"]
-            sentiment_state["fng_value"] = value
-            sentiment_state["fng_label"] = label
-
-            now = time.time()
-            zone = "fear" if value <= FNG_EXTREME_FEAR else "greed" if value >= FNG_EXTREME_GREED else None
-            if zone and zone != last_zone and (now - last_ts) > FNG_COOLDOWN:
-                emoji = "😨" if zone == "fear" else "🤑"
-                msg = (
-                    "Extreme Fear → posible oportunidad de compra (contrarian)"
-                    if zone == "fear"
-                    else "Extreme Greed → posible sobrecalentamiento"
-                )
-                tg.send(
-                    f"{emoji} Fear & Greed Index: {value} — {label}\n{msg}",
-                    buttons=[("Ver índice", "https://alternative.me/crypto/fear-and-greed-index/")],
-                    prio=PRIO_FNG,
-                )
-                last_zone, last_ts = zone, now
-                log.info("SEÑAL F&G: %d (%s)", value, label)
-            elif not zone:
-                last_zone = None
-        except Exception as e:
-            log.warning("Error Fear & Greed: %s", e)
-        await asyncio.sleep(FNG_CHECK_INTERVAL)
-
-
-# ─── Long/Short (top N) ───────────────────────────────────────────────────────
-
-async def fetch_ls(client, sym, sem):
-    """Devuelve dict con los datos o None. Lanza RuntimeError('ratelimit') si Binance limita."""
-    params = {"symbol": sym, "period": LS_PERIOD, "limit": 1}
-    async with sem:
-        g, t = await asyncio.gather(
-            client.get(FAPI_LS_GLOBAL, params=params, timeout=10),
-            client.get(FAPI_LS_TOP, params=params, timeout=10),
-            return_exceptions=True,
-        )
-    if isinstance(g, Exception):
-        return None
-    if g.status_code in (418, 429):
-        raise RuntimeError("ratelimit")
-    if g.status_code != 200:
-        return None
-    gj = g.json()[0]
-    out = {
-        "sym": sym,
-        "long": float(gj["longAccount"]),
-        "short": float(gj["shortAccount"]),
-        "ratio": float(gj["longShortRatio"]),
-        "top_long": None,
-        "top_short": None,
-    }
-    if not isinstance(t, Exception) and t.status_code == 200:
-        try:
-            tj = t.json()[0]
-            out["top_long"] = float(tj["longAccount"])
-            out["top_short"] = float(tj["shortAccount"])
-        except Exception:
-            pass
-    return out
-
-
-def ls_evaluate(d):
-    """Condiciones que superan el umbral. Devuelve (alertas, score, etiqueta de la más extrema)."""
-    alerts, score, tag = [], 0.0, ""
-    checks = (
-        (d["long"], LS_LONG_THRESHOLD, "Global Longs", "longs"),
-        (d["short"], LS_SHORT_THRESHOLD, "Global Shorts", "shorts"),
-        (d["top_long"], LS_LONG_THRESHOLD, "Top Traders Longs", "top longs"),
-        (d["top_short"], LS_SHORT_THRESHOLD, "Top Traders Shorts", "top shorts"),
-    )
-    for value, threshold, name, short in checks:
-        if value is not None and value >= threshold:
-            alerts.append(f"{name} {value * 100:.1f}%")
-            if value > score:
-                score, tag = value, f"{value * 100:.0f}% {short}"
-    return alerts, score, tag
-
-
-def ls_message(d, alerts, tag):
-    lines = [
-        f"⚖️ {d['sym']} {tag} ({LS_PERIOD})",
-        f"Global → L {d['long'] * 100:.1f}% / S {d['short'] * 100:.1f}% (ratio {d['ratio']:.2f})",
-    ]
-    if d["top_long"] is not None:
-        lines.append(f"Top Traders → L {d['top_long'] * 100:.1f}% / S {d['top_short'] * 100:.1f}%")
-    lines.append("")
-    lines.extend(f"• {a}" for a in alerts)
-    return "\n".join(lines)
-
-
-async def monitor_long_short(client, tg, futures_symbols):
-    symbols = futures_symbols[:LS_TOP_N]
-    if not symbols:
-        return
-    last_alert = {}
-    sem = asyncio.Semaphore(LS_CONCURRENCY)
-    log.info("Long/Short activo sobre top %d futuros (cada %ds)", len(symbols), LS_CHECK_INTERVAL)
-
-    while True:
-        rate_limited = False
-        results = await asyncio.gather(*(fetch_ls(client, s, sem) for s in symbols), return_exceptions=True)
-        now = time.time()
-        found = []
-        for d in results:
-            if isinstance(d, RuntimeError):
-                rate_limited = True
-                continue
-            if not d or now - last_alert.get(d["sym"], 0) < LS_COOLDOWN:
-                continue
-            alerts, score, tag = ls_evaluate(d)
-            if alerts:
-                found.append((score, d, alerts, tag))
-
-        found.sort(key=lambda x: x[0], reverse=True)
-        for _, d, alerts, tag in found[:LS_MAX_PER_CYCLE]:
-            tg.send(ls_message(d, alerts, tag), buttons=[(f"Abrir {d['sym']}", fut_url(d["sym"]))], prio=PRIO_LS)
-            last_alert[d["sym"]] = now
-            log.info("SEÑAL LS %s: %s", d["sym"], alerts)
-
-        if rate_limited:
-            log.warning("Binance limitó Long/Short (418/429). Pauso 60 s")
-            await asyncio.sleep(60)
-        await asyncio.sleep(LS_CHECK_INTERVAL)
-
-
-# ─── Funding Rate (TODOS los perpetuos, en vivo) ──────────────────────────────
-
-def process_funding(items, last, tg):
-    """items: iterable de (symbol, rate, mark_price). Agrupa los extremos en un solo mensaje."""
-    now = time.time()
-    ext = []
-    for sym, rate, price in items:
-        if abs(rate) < FUNDING_THRESHOLD:
-            continue
-        if not sym.endswith("USDT") or "_" in sym:
-            continue
-        if now - last.get(sym, 0) < FUNDING_COOLDOWN:
-            continue
-        ext.append((sym, rate, price))
-    if not ext:
-        return
-    ext.sort(key=lambda x: abs(x[1]), reverse=True)
-    shown = ext[:FUNDING_MAX_PER_MSG]
-    top_sym, top_rate, _ = shown[0]
-    more = f" +{len(shown) - 1} más" if len(shown) > 1 else ""
-    lines = [
-        f"💰 {top_sym} {top_rate * 100:+.3f}% ({'longs pagan' if top_rate > 0 else 'shorts pagan'}){more}",
-        f"Funding extremo (umbral ±{FUNDING_THRESHOLD * 100:.2f}%)",
-        "",
-    ]
-    for sym, rate, _ in shown:
-        last[sym] = now  # solo los mostrados entran en cooldown
-        emoji = "🔥" if abs(rate) >= FUNDING_THRESHOLD * 2 else "•"
-        who = "longs pagan" if rate > 0 else "shorts pagan"
-        lines.append(f"{emoji} {sym}: {rate * 100:+.4f}% ({who})")
-    buttons = [(f"Abrir {s}", fut_url(s)) for s, _, _ in shown[:5]]
-    tg.send("\n".join(lines), buttons=buttons, prio=PRIO_FUNDING)
-    log.info("SEÑAL FUNDING: %s", ", ".join(f"{s} {r * 100:+.3f}%" for s, r, _ in shown))
-
-
-async def funding_rest_poll(client, last, tg):
-    r = await client.get(FAPI_PREMIUM, timeout=15)
-    r.raise_for_status()
-    items = []
-    for it in r.json():
-        v = it.get("lastFundingRate")
-        if v in (None, ""):
-            continue
-        try:
-            items.append((it["symbol"], float(v), float(it.get("markPrice") or 0)))
-        except (TypeError, ValueError, KeyError):
-            continue
-    process_funding(items, last, tg)
-
-
-async def monitor_funding(client, tg):
-    """
-    WebSocket !markPrice@arr@1s: funding de todos los perpetuos cada segundo.
-    Si el stream falla o se queda mudo, cae a polling REST (/premiumIndex) mientras reconecta.
-    """
-    last = {}
-    backoff = 3
-    fails = 0
-    log.info("Funding Rate en vivo activo (todos los perpetuos USDT-M)")
-    while True:
-        try:
-            async with websockets.connect(
-                FSTREAM_MARK, ping_interval=20, max_size=2**23, compression=None, open_timeout=10
-            ) as ws:
-                backoff = 3
-                while True:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=20)
-                    fails = 0
-                    data = loads(raw).get("data")
-                    if not isinstance(data, list):
-                        continue
-                    items = []
-                    for it in data:
-                        r = it.get("r")
-                        if not r:
-                            continue
+                    if r.status_code == 429:
                         try:
-                            items.append((it["s"], float(r), float(it.get("p") or 0)))
-                        except (TypeError, ValueError, KeyError):
-                            continue
-                    process_funding(items, last, tg)
+                            wait = float(r.json().get("parameters", {}).get("retry_after", 2))
+                        except Exception:
+                            wait = 2.0
+                        log.warning("Telegram pide esperar %.0f s", wait)
+                        await asyncio.sleep(wait + 0.2)
+                        continue
+                    r.raise_for_status()
+                    break
+                except Exception as e:
+                    log.error("Error enviando a Telegram: %s", scrub(e))
+                    await asyncio.sleep(1 + attempt)
+
+    async def keepalive(self):
+        """Evita que se cierre la conexión TLS con Telegram (ahorra cientos de ms en cada aviso)."""
+        while True:
+            await asyncio.sleep(25)
+            try:
+                await self.client.get(self.ping_url, timeout=10)
+            except Exception as e:
+                log.debug("keepalive Telegram: %s", scrub(e))
+
+
+# ───────────────────────────── Escáner ─────────────────────────────
+def new_stats():
+    return {"n": 0, "done": 0, "ret": {h: [] for h in HORIZONS}, "up": [], "dn": [], "hit": 0, "lead": []}
+
+
+class Scanner:
+    def __init__(self, notifier):
+        self.notifier = notifier
+        self.syms = {}
+        self.conn_ts = None                   # reloj de Binance del primer dato de la conexión actual
+        self.first_ts = None
+        self.now = 0.0                        # último instante visto (reloj de Binance)
+        self.sent = collections.deque()       # instantes de avisos enviados (tope por minuto)
+        self.pre_sent = collections.deque()   # instantes de vigilancias enviadas (tope por hora)
+        self.open = collections.defaultdict(list)   # seguimientos abiertos por par
+        self.stats = {"PUMP": new_stats(), "PRE": new_stats()}
+        self.n_updates = 0
+        self.last_lag = 0.0
+        self.announced = False
+        self.omitted = 0                      # avisos omitidos por los topes
+        self.last_omit_log = float("-inf")
+
+    # ── conexión ──
+    def on_connect(self):
+        """Tras (re)conectar, olvida la historia: hubo un hueco y no debe contarse como volumen."""
+        self.conn_ts = None
+        for st in self.syms.values():
+            st.hist.clear()
+            st.last_q = None
+
+    def on_batch(self, items):
+        wall = time.time()
+        last_ts = None
+        for d in items:
+            s = d.get("s", "")
+            if not s.endswith(QUOTE) or s[: -len(QUOTE)] in EXCLUDE:
+                continue
+            try:
+                ts, c, o, q = d["E"] / 1000.0, float(d["c"]), float(d["o"]), float(d["q"])
+            except (KeyError, ValueError, TypeError):
+                continue                              # dato incompleto: se ignora
+            try:
+                self.on_tick(s, ts, c, o, q)
+                last_ts = ts
+            except Exception:
+                log.exception("Error procesando %s", s)
+        if last_ts is not None:
+            self.last_lag = max(0.0, wall - last_ts)
+        if not self.announced:
+            self.announced = True
+            n = sum(1 for d in items if str(d.get("s", "")).endswith(QUOTE))
+            self.notifier.send(
+                f"✅ Bot en marcha (tiempo real). Vigilo unos {n} pares {QUOTE}; "
+                f"calentando {PRE_WINDOW:.0f} s antes del primer aviso.\n"
+                f"🚀 PUMP: +{PUMP_MOVE * 100:.1f}% en {PUMP_WINDOW:.0f} s con {PUMP_VOL_X:g}x el volumen normal\n"
+                f"👀 VIGILANCIA: {'activa' if PRE_ENABLED else 'desactivada'}"
+            )
+
+    # ── detección ──
+    def on_tick(self, s, ts, c, o, q):
+        if c <= 0:
+            return
+        if self.conn_ts is None:
+            self.conn_ts = ts
+            if self.first_ts is None:
+                self.first_ts = ts
+        if ts > self.now:
+            self.now = ts
+        self.n_updates += 1
+
+        st = self.syms.get(s)
+        if st is None:
+            st = self.syms[s] = Sym()
+        h = st.hist
+        if h and ts < h[-1][0]:
+            return                                    # dato atrasado: se ignora
+        # El volumen de 24 h es una ventana móvil: lo que sube entre dos lecturas es volumen nuevo.
+        # Lo que baja es volumen antiguo saliendo de la ventana: se ignora (nunca crea falsas alertas).
+        flow = 0.0 if st.last_q is None else max(0.0, q - st.last_q)
+        st.last_q = q
+        st.price, st.open24, st.q24 = c, o, q
+        h.append((ts, c, flow))
+        while len(h) > 1 and ts - h[1][0] >= KEEP:
+            h.popleft()
+        for tr in self.open.get(s, ()):
+            if c > tr["hi"]:
+                tr["hi"] = c
+            if c < tr["lo"]:
+                tr["lo"] = c
+
+        up = ts - self.conn_ts                        # segundos de datos desde que (re)conectó
+        if up < PUMP_WINDOW or q < max(MIN_24H_USDT, 1.0):
+            return
+        base = q / 86400.0                            # USDT por segundo en un día normal
+
+        # 🚀 PUMP
+        flow_w, lo, lo_t, hi, start = window_stats(h, ts, PUMP_WINDOW)
+        rise = c / lo - 1.0
+        ratio = flow_w / (base * PUMP_WINDOW)
+        if (rise >= PUMP_MOVE and flow_w >= PUMP_MIN_USDT and ratio >= PUMP_VOL_X
+                and c >= hi * NEAR_HIGH and c >= start):
+            if ts - st.pump_ts >= COOLDOWN:
+                self.fire("PUMP", s, st, ts, rise, max(ts - lo_t, 1.0), flow_w, ratio, PUMP_WINDOW)
+            return                                    # ya es pump: no tiene sentido evaluar vigilancia
+
+        # 👀 VIGILANCIA (subida NETA en la ventana: el rebote desde un mínimo en un mercado ruidoso no vale)
+        if (not PRE_ENABLED or up < PRE_WINDOW
+                or ts - st.pre_ts < PRE_COOLDOWN or ts - st.pump_ts < COOLDOWN):
+            return
+        flow_w, lo, lo_t, hi, start = window_stats(h, ts, PRE_WINDOW)
+        net = c / start - 1.0
+        if net < PRE_MIN_MOVE or flow_w < PRE_MIN_USDT or c < hi * NEAR_HIGH:
+            return
+        ratio = flow_w / (base * PRE_WINDOW)
+        if ratio < PRE_VOL_X:
+            return
+        if window_stats(h, ts, RECENT)[0] < PRE_ACCEL * flow_w:
+            return                                    # el volumen es viejo, ya no se acelera
+        self.fire("PRE", s, st, ts, net, PRE_WINDOW, flow_w, ratio, PRE_WINDOW)
+
+    # ── avisos ──
+    def fire(self, kind, s, st, ts, rise, age, flow, ratio, window):
+        while self.sent and ts - self.sent[0] > 60:
+            self.sent.popleft()
+        if len(self.sent) >= MAX_ALERTS_PER_MIN:
+            self.omitted += 1
+            if ts - self.last_omit_log > 60:
+                self.last_omit_log = ts
+                log.info("Tope de avisos por minuto (%d): omito %s %s (y los que sigan)", MAX_ALERTS_PER_MIN, kind, s)
+            return False
+        if kind == "PRE":
+            while self.pre_sent and ts - self.pre_sent[0] > 3600:
+                self.pre_sent.popleft()
+            if len(self.pre_sent) >= PRE_MAX_PER_HOUR:
+                self.omitted += 1
+                return False
+            self.pre_sent.append(ts)
+        self.sent.append(ts)
+
+        lead = None
+        if kind == "PUMP":
+            if ts - st.pre_ts <= 1200:
+                lead = ts - st.pre_ts
+            st.pump_ts = ts
+        else:
+            st.pre_ts = ts
+
+        base = s[: -len(QUOTE)]
+        chg = (st.price / st.open24 - 1.0) * 100 if st.open24 > 0 else 0.0
+        ctx = f"24 h: {chg:+.1f}% · {fmt_usd(st.q24)} {QUOTE} negociados"
+        link = f"https://www.binance.com/en/trade/{base}_{QUOTE}"
+        if kind == "PUMP":
+            lines = [
+                f"🚀 PUMP EN CURSO · {base}/{QUOTE}",
+                f"Precio {fmt_price(st.price)} · +{rise * 100:.1f}% en {age:.0f} s",
+                f"Volumen {ratio:.0f}x lo normal · {flow:,.0f} {QUOTE} en {window:.0f} s",
+                ctx,
+            ]
+            if lead is not None:
+                lines.append(f"👀 Ya te avisé en VIGILANCIA hace {fmt_dur(lead)}")
+            lines += [link, "", "Solo es un aviso, no una recomendación. Puede llegar tarde o ser falso: revisa el gráfico."]
+        else:
+            lines = [
+                f"👀 VIGILANCIA · {base}/{QUOTE}",
+                f"Volumen {ratio:.0f}x lo normal en {window:.0f} s ({flow:,.0f} {QUOTE}) y el precio sube +{rise * 100:.1f}%",
+                f"Precio {fmt_price(st.price)}",
+                ctx,
+                "Señal débil: muchas veces no pasa nada. Si se acelera, te llegará el aviso 🚀.",
+                link,
+            ]
+        self.notifier.send("\n".join(lines))
+        self.track(kind, s, st.price, ts)
+        log.info("ALERTA %s %s t=%.1f precio=%s subida=%.2f%% edad=%.0fs volumen=%.1fx flujo=%.0f lag=%.2fs",
+                 kind, s, ts, fmt_price(st.price), rise * 100, age, ratio, flow, self.last_lag)
+        return True
+
+    # ── seguimiento de resultados ──
+    def track(self, kind, s, price, ts):
+        self.stats[kind]["n"] += 1
+        self.open[s].append({"kind": kind, "t0": ts, "p0": price, "hi": price, "lo": price, "done": set()})
+
+    def check_trackers(self):
+        now = self.now
+        for s in list(self.open):
+            st = self.syms.get(s)
+            for tr in list(self.open[s]):
+                el = now - tr["t0"]
+                if st is not None:
+                    for hz in HORIZONS:
+                        if hz not in tr["done"] and el >= hz:
+                            ret = st.price / tr["p0"] - 1.0
+                            tr["done"].add(hz)
+                            self.stats[tr["kind"]]["ret"][hz].append(ret)
+                            log.info("RESULTADO %s %s a %d s: %+.2f%%", tr["kind"], s, hz, ret * 100)
+                if len(tr["done"]) == len(HORIZONS):
+                    sd = self.stats[tr["kind"]]
+                    sd["done"] += 1
+                    sd["up"].append(tr["hi"] / tr["p0"] - 1.0)
+                    sd["dn"].append(tr["lo"] / tr["p0"] - 1.0)
+                    if tr["kind"] == "PRE" and st is not None and tr["t0"] < st.pump_ts <= tr["t0"] + HORIZONS[-1]:
+                        sd["hit"] += 1
+                        sd["lead"].append(st.pump_ts - tr["t0"])
+                    self.open[s].remove(tr)
+            if not self.open[s]:
+                del self.open[s]
+
+    def summary(self):
+        up = (self.now - self.first_ts) if self.first_ts else 0
+        lines = [f"📊 Resumen desde el arranque ({fmt_dur(up)} de datos)"]
+        for kind, label in (("PUMP", "🚀 PUMP"), ("PRE", "👀 VIGILANCIA")):
+            sd = self.stats[kind]
+            if sd["n"] == 0:
+                lines.append(f"{label}: 0 avisos")
+                continue
+            lines.append(f"{label}: {sd['n']} avisos ({sd['done']} con 15 min ya medidos)")
+            for hz in HORIZONS:
+                r = self.stats[kind]["ret"][hz]
+                if r:
+                    pos = 100 * sum(1 for x in r if x > 0) / len(r)
+                    lines.append(f"  a {hz // 60} min: {pos:.0f}% en positivo · media {100 * sum(r) / len(r):+.2f}%")
+            if sd["up"]:
+                lines.append(
+                    f"  en 15 min: punto más alto medio {100 * sum(sd['up']) / len(sd['up']):+.2f}% "
+                    f"· más bajo medio {100 * sum(sd['dn']) / len(sd['dn']):+.2f}%")
+            if kind == "PRE" and sd["done"]:
+                extra = f" (adelanto medio {fmt_dur(sum(sd['lead']) / len(sd['lead']))})" if sd["lead"] else ""
+                lines.append(f"  acabaron en 🚀 PUMP: {sd['hit']} de {sd['done']}{extra}")
+        lines.append("Cifras brutas, sin comisiones ni deslizamiento. Con pocos avisos no son concluyentes.")
+        return "\n".join(lines)
+
+    async def track_loop(self):
+        while True:
+            await asyncio.sleep(TRACK_POLL)
+            try:
+                self.check_trackers()
+            except Exception:
+                log.exception("Error en el seguimiento de resultados")
+
+    async def summary_loop(self):
+        if SUMMARY_HOURS <= 0:
+            return
+        while True:
+            await asyncio.sleep(SUMMARY_HOURS * 3600)
+            self.notifier.send(self.summary())
+
+    async def heartbeat_loop(self):
+        last = 0
+        while True:
+            await asyncio.sleep(60)
+            n = self.n_updates
+            log.info("♥ %d pares · %d actualizaciones/min · retraso del feed %.1f s · avisos: %d PUMP, %d VIGILANCIA · omitidos por tope: %d",
+                     len(self.syms), n - last, self.last_lag, self.stats["PUMP"]["n"], self.stats["PRE"]["n"], self.omitted)
+            last = n
+
+
+# ───────────────────────────── Conexión a Binance ─────────────────────────────
+async def stream(scanner):
+    url = f"{BINANCE_WS}/ws/!miniTicker@arr"
+    backoff = 5
+    while True:
+        try:
+            async with websockets.connect(
+                url, ping_interval=20, ping_timeout=20, max_size=2**23, compression=None
+            ) as ws:
+                log.info("Conectado a %s", url)
+                scanner.on_connect()
+                backoff = 5
+                while True:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=STALL_TIMEOUT)
+                    msg = json.loads(raw)
+                    items = msg.get("data", msg) if isinstance(msg, dict) else msg
+                    if isinstance(items, list):
+                        scanner.on_batch(items)
+        except ConnectionClosedOK:
+            log.info("Binance cerró la conexión (ocurre cada 24 h). Reconecto.")
+            await asyncio.sleep(1)
         except Exception as e:
-            fails += 1
-            log.warning("Stream funding caído (%s). Reintento en %ds", type(e).__name__, backoff)
-            if fails >= 2:  # respaldo: no te quedas sin señales de funding
-                try:
-                    await funding_rest_poll(client, last, tg)
-                except Exception as e2:
-                    log.warning("Respaldo REST funding falló: %s", e2)
+            if "451" in str(e) or "403" in str(e):
+                log.error("Binance rechaza esta región (451/403). Cambia la región del servicio en Railway.")
+            log.warning("Conexión caída (%s). Reintento en %ds", e, backoff)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
 
-
-# ─── Main ─────────────────────────────────────────────────────────────────────
 
 async def main():
-    tg = Notifier()
-    limits = httpx.Limits(max_keepalive_connections=40, max_connections=60)
+    limits = httpx.Limits(max_keepalive_connections=2, keepalive_expiry=120)
     async with httpx.AsyncClient(limits=limits) as client:
-        await tg.start()
-
-        symbols = await fetch_symbols(client)
-        if not symbols:
-            raise RuntimeError("No quedaron pares spot para escanear")
-        futures_symbols = await fetch_futures_symbols(client)
-
-        vols, last, alerted = {}, {}, {}
-
-        # Sentimiento y funding arrancan ya, sin esperar a la precarga de historial
-        spawn(monitor_fear_greed(client, tg))
-        spawn(monitor_funding(client, tg))
-        if futures_symbols:
-            spawn(monitor_long_short(client, tg, futures_symbols))
-
-        await preload_history(client, symbols, vols)
-
-        tg.send(
-            f"✅ Bot iniciado (solo señales, no opera)\n"
-            f"• Volumen spot: {len(symbols)} pares {QUOTE} ({INTERVAL}), alerta en tiempo real\n"
-            f"• Funding: todos los perpetuos USDT-M, en vivo\n"
-            f"• Long/Short: top {min(LS_TOP_N, len(futures_symbols))} futuros\n"
-            f"• Fear & Greed activo",
-            prio=PRIO_LS,
+        notifier = Notifier(client)
+        scanner = Scanner(notifier)
+        await asyncio.gather(
+            notifier.worker(),
+            notifier.keepalive(),
+            stream(scanner),
+            scanner.track_loop(),
+            scanner.summary_loop(),
+            scanner.heartbeat_loop(),
         )
-
-        groups = [symbols[i:i + STREAMS_PER_CONN] for i in range(0, len(symbols), STREAMS_PER_CONN)]
-        await asyncio.gather(*(watch_group(g, tg, vols, last, alerted) for g in groups))
-
-
-def run():
-    try:
-        import uvloop
-    except ImportError:
-        asyncio.run(main())
-        return
-    if sys.version_info >= (3, 12):
-        asyncio.run(main(), loop_factory=uvloop.new_event_loop)
-    else:
-        uvloop.install()
-        asyncio.run(main())
 
 
 if __name__ == "__main__":
-    run()
+    asyncio.run(main())
